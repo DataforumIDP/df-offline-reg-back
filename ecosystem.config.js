@@ -1,8 +1,8 @@
 module.exports = {
   apps: [{
     name: "back.ofline-registration",
-    script: "./dist/#src/index.js",
-    watch: true,
+    cwd: "/opt/server/rega/back",
+    script: "./app/dist/#src/index.js",
     node_args: "--no-warnings"
   }]
 }

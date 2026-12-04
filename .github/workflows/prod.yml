@@ -1,0 +1,116 @@
+# Node/Express/TS: сборка на раннере (tsc + прод-зависимости), артефакт в DEPLOY_DIR/app, pm2 delete+start
+name: Deploy back to prod
+
+on:
+    push:
+        branches:
+            - prod
+    workflow_dispatch:
+
+concurrency:
+    group: deploy-prod
+    cancel-in-progress: false
+
+jobs:
+    build:
+        name: Build on runner
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/checkout@v4
+
+            - uses: actions/setup-node@v4
+              with:
+                  node-version: '24'   # = Node на сервере (v24.21.0)
+                  cache: yarn
+
+            - run: yarn install --frozen-lockfile
+            # yarn build нельзя: в нём git pull/pm2 — вызывать tsc напрямую
+            - run: yarn tsc
+
+            - name: Keep only production dependencies
+              run: yarn install --production --frozen-lockfile --non-interactive
+
+            - name: Pack app
+              run: tar -czf back-app.tar.gz dist node_modules package.json ecosystem.config.js
+
+            - uses: actions/upload-artifact@v4
+              with:
+                  name: back-app
+                  path: back-app.tar.gz
+                  retention-days: 14
+
+            - name: Notify about build failure
+              if: failure()
+              env:
+                  ALERT_TOKEN: ${{ secrets.ALERT_WEBHOOK_TOKEN }}
+              run: |
+                  TEXT="CI build failed: $GITHUB_REPOSITORY, branch $GITHUB_REF_NAME, commit ${GITHUB_SHA:0:7}. Log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+                  curl -sS -X POST 'https://alert-df.mooo.com/8jpohzmi/send' \
+                      -H "Authorization: Bearer $ALERT_TOKEN" \
+                      -H 'Content-Type: application/json' \
+                      --data-binary "{\"text\": \"$TEXT\"}"
+
+    deploy:
+        name: Ship app to server
+        needs: build
+        runs-on: ubuntu-latest
+        steps:
+            - uses: actions/download-artifact@v4
+              with:
+                  name: back-app
+
+            - name: Upload tarball
+              uses: appleboy/scp-action@v0.1.7
+              with:
+                  host: ${{ secrets.DEPLOY_SSH_HOST }}
+                  username: ${{ secrets.DEPLOY_SSH_USER }}
+                  key: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
+                  port: 22
+                  source: back-app.tar.gz
+                  target: /tmp/deploy-rega-back
+
+            - name: Swap and restart
+              uses: appleboy/ssh-action@v1.2.0
+              env:
+                  DEPLOY_DIR: ${{ secrets.DEPLOY_DIR }}
+              with:
+                  host: ${{ secrets.DEPLOY_SSH_HOST }}
+                  username: ${{ secrets.DEPLOY_SSH_USER }}
+                  key: ${{ secrets.DEPLOY_SSH_PRIVATE_KEY }}
+                  port: 22
+                  envs: DEPLOY_DIR
+                  script_stop: true
+                  script: |
+                      source ~/.profile || true
+                      source ~/.nvm/nvm.sh || true
+
+                      cd "$DEPLOY_DIR"
+                      git config --global --add safe.directory "$DEPLOY_DIR"
+                      git config core.fileMode false
+                      git fetch origin prod
+                      git reset --hard origin/prod
+
+                      rm -rf /tmp/deploy-rega-back/new
+                      mkdir -p /tmp/deploy-rega-back/new
+                      tar -xzf /tmp/deploy-rega-back/back-app.tar.gz -C /tmp/deploy-rega-back/new
+                      chown -R root:root /tmp/deploy-rega-back/new
+
+                      # атомарная замена приложения; app.old — откат
+                      rm -rf app.old
+                      mv app app.old || true
+                      mv /tmp/deploy-rega-back/new app
+
+                      # ВАЖНО: pm2 restart не меняет script из экосистемы (fork) — только delete+start
+                      pm2 delete back.ofline-registration --silent || true
+                      pm2 start app/ecosystem.config.js
+                      sleep 3
+                      pm2 status back.ofline-registration
+
+                      # порт из серверного .env; любой HTTP-ответ (не 000) = процесс слушает
+                      PORT=$(sed -n 's/^PORT=//p' .env | head -1); PORT=${PORT:-3457}
+                      CODE=$(curl -s -o /dev/null -w '%{http_code}' "http://localhost:$PORT/")
+                      if [ "$CODE" = "000" ]; then
+                          echo "Health check failed: not listening on $PORT"
+                          exit 1
+                      fi
+                      echo "Health check OK: HTTP $CODE"
